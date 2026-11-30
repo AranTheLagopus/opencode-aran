@@ -12,6 +12,11 @@ export const PLATFORM = {
     extension: "tar.gz",
     sha256: "a740b91c82eaf9914cfedd353572f2791cbe0162c84101ee0951058f4dcbc90d",
   },
+  "arm64-linux-musl": {
+    platform: "aarch64-unknown-linux-musl",
+    extension: "tar.gz",
+    sha256: "800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915",
+  },
   "x64-darwin": {
     platform: "x86_64-apple-darwin",
     extension: "tar.gz",

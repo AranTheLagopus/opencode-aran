@@ -29,7 +29,6 @@ export namespace RipgrepBinary {
       const http = HttpClient.filterStatusOk(yield* HttpClient.HttpClient)
       const spawner = yield* ChildProcessSpawner
       const global = yield* Global.Service
-      const findExecutable = (name: string) => which(name, undefined, global.bin)
 
       const run = Effect.fnUntraced(function* (command: string, args: string[], cwd: string) {
         const handle = yield* spawner.spawn(ChildProcess.make(command, args, { cwd, extendEnv: true, stdin: "ignore" }))
@@ -78,9 +77,10 @@ export namespace RipgrepBinary {
         if (process.platform !== "win32") yield* fs.chmod(target, 0o755)
       }, Effect.scoped)
 
-      const target = path.join(global.bin, `rg${process.platform === "win32" ? ".exe" : ""}`)
+      // One folder per pinned version, so a new pin replaces the copy an older OpenCode installed.
+      const target = path.join(global.bin, `ripgrep-${VERSION}`, `rg${process.platform === "win32" ? ".exe" : ""}`)
       const existing = Effect.gen(function* () {
-        const system = yield* Effect.sync(() => findExecutable(process.platform === "win32" ? "rg.exe" : "rg"))
+        const system = yield* Effect.sync(() => which(process.platform === "win32" ? "rg.exe" : "rg"))
         if (system && (yield* fs.isFile(system).pipe(Effect.orDie))) return system
         if (yield* fs.isFile(target).pipe(Effect.orDie)) return target
       })
@@ -98,7 +98,12 @@ export namespace RipgrepBinary {
             return target
           }
 
-          const platformKey = `${process.arch}-${process.platform}` as keyof typeof PLATFORM
+          // ripgrep's glibc build can't run on musl, so musl arm64 machines, found by their loader, take the musl one.
+          const musl =
+            process.platform === "linux" &&
+            process.arch === "arm64" &&
+            (yield* fs.existsSafe("/lib/ld-musl-aarch64.so.1"))
+          const platformKey = `${process.arch}-${process.platform}${musl ? "-musl" : ""}` as keyof typeof PLATFORM
           const config = PLATFORM[platformKey]
           if (!config) throw new Error(`unsupported platform for ripgrep: ${platformKey}`)
 
@@ -107,7 +112,7 @@ export namespace RipgrepBinary {
           const archive = path.join(global.bin, filename)
 
           yield* Effect.logInfo("downloading ripgrep", { url })
-          yield* fs.ensureDir(global.bin).pipe(Effect.orDie)
+          yield* fs.ensureDir(path.dirname(target)).pipe(Effect.orDie)
           const bytes = yield* HttpClientRequest.get(url).pipe(
             http.execute,
             Effect.flatMap((response) => response.arrayBuffer),
