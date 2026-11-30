@@ -273,6 +273,7 @@ Generated files are committed. `bun run generate` runs every generator in `scrip
 | `api.ts` | The API types, request builders and methods; the Luau client's operations table |
 | `commands.ts`, `cli-output.ts` | The CLI's command tree, and its help and usage-error goldens |
 | `config.ts`, `keybinds.ts` | The keybind names of `cli.json`, with each default and description |
+| `flags.ts` | The feature flags, and which are opt-in-only or local-only |
 | `themes.ts` | The built-in themes |
 | `grammars.ts` | The highlight queries (`assets/queries/`) |
 | `plugin-schema.ts`, `plugin-types-luau.ts` | The plugin contract's JSON Schema, and the Luau type stub from it |
