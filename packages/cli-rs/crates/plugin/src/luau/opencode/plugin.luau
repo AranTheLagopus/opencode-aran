@@ -2003,6 +2003,7 @@ export type ConfigInfoEncoded = {
         compaction_jobs: boolean?,
         sqlite_fts: boolean?,
         browser_stream_tunnel: boolean?,
+        rich_media: boolean?,
         video_generate: (boolean | {
             model: (string | {
                 providerID: string,
