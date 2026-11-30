@@ -10,7 +10,7 @@ import type { Story } from "./index"
 import { StoryFooter } from "./footer"
 
 /** The media in a `path.delimiter`-separated list of files and directories; missing paths and other files are skipped. */
-function parseStoryMedia(value: string): MediaItem[] {
+export function parseStoryMedia(value: string): MediaItem[] {
   const files = value
     .split(path.delimiter)
     .filter(Boolean)
