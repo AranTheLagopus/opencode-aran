@@ -5,7 +5,9 @@ import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
+import { Environment } from "@opencode/core/environment/index"
 import { Location } from "@opencode/core/location"
+import { Machines } from "@opencode/core/machine/machines"
 import { Permission } from "@opencode/core/permission"
 import { PermissionTable } from "@opencode/core/permission/sql"
 import { PermissionSaved } from "@opencode/core/permission/saved"
@@ -21,6 +23,7 @@ import { Tool } from "@opencode/core/tool"
 import { Wildcard } from "@opencode/core/util/wildcard"
 import { eq } from "drizzle-orm"
 import { location } from "./fixture/location"
+import { makeWorker } from "./fixture/machine-worker"
 import { testEffect } from "./lib/effect"
 
 const current = Layer.succeed(
@@ -383,6 +386,7 @@ describe("Permission", () => {
       process.platform === "win32" ? "ask" : "allow",
     )
     expect(Wildcard.match(".OPENCODE/x", ".opencode/*", true)).toBe(true)
+    expect(Wildcard.match(".OPENCODE/x", ".opencode/*", false)).toBe(false)
     expect(Wildcard.match(".OPENCODE/x", ".opencode/*")).toBe(process.platform === "win32")
   })
 
@@ -410,7 +414,135 @@ describe("Permission", () => {
     expect(Permission.evaluate("read", "gpu:/WORK/a", rules).effect).toBe(
       process.platform === "darwin" || process.platform === "win32" ? "deny" : "allow",
     )
+    // Workspace sandboxes run on Linux (case-sensitive) even on macOS and Windows hosts.
+    for (const action of ["read", "edit", "external_directory"] as const) {
+      const sandboxAllow: Permission.Ruleset = [{ action, resource: "wrk_abc:/workspace/secret/*", effect: "allow" }]
+      expect(Permission.evaluate(action, "wrk_abc:/workspace/secret/file", sandboxAllow).effect).toBe("allow")
+      expect(Permission.evaluate(action, "wrk_abc:/workspace/Secret/file", sandboxAllow).effect).toBe("ask")
+      expect(Permission.ignoresCase(action, "wrk_abc:/workspace/Secret/file")).toBe(false)
+    }
+    expect(Permission.ignoresCase("read", "wrk_abc:C:/Windows/win.ini")).toBe(true)
+    expect(
+      Permission.evaluate("read", "wrk_abc:c:/windows/win.ini", [
+        { action: "read", resource: "wrk_abc:C:/Windows/*", effect: "deny" },
+      ]).effect,
+    ).toBe("deny")
+    // Unprefixed paths inside a Location follow its explicit caseInsensitive option when provided.
+    const unprefixed = Permission.Policy.fromRules([
+      { action: "read", resource: "src/secret.ts", effect: "deny" },
+      { action: "external_directory", resource: "/outside/public/*", effect: "allow" },
+    ])
+    expect(Permission.Policy.evaluate(unprefixed, "read", "src/SECRET.ts", { caseInsensitive: false }).effect).toBe(
+      "ask",
+    )
+    expect(Permission.Policy.evaluate(unprefixed, "read", "src/SECRET.ts", { caseInsensitive: true }).effect).toBe(
+      "deny",
+    )
+    expect(
+      Permission.Policy.evaluateAll(unprefixed, "external_directory", ["/outside/PUBLIC/*"], {
+        caseInsensitive: false,
+      }),
+    ).toBe("ask")
+    // Paired machine lookup overrides the enclosing Location's caseInsensitive option.
+    const machineRules = Permission.Policy.fromRules([
+      { action: "read", resource: "mac:/Users/x/.ssh/*", effect: "deny" },
+      { action: "read", resource: "box:/work/src/*", effect: "deny" },
+      { action: "read", resource: "box:/work/src/public/*", effect: "allow" },
+    ])
+    const machineOptions: Permission.EvaluateOptions = {
+      caseInsensitive: false,
+      machineCaseInsensitive: (machine) => (machine === "mac" ? true : machine === "box" ? false : undefined),
+    }
+    expect(Permission.Policy.evaluate(machineRules, "read", "mac:/Users/x/.SSH/id_rsa", machineOptions).effect).toBe(
+      "deny",
+    )
+    expect(
+      Permission.Policy.evaluate(machineRules, "read", "box:/work/src/PUBLIC/secret.md", machineOptions).effect,
+    ).toBe("deny")
+    expect(Permission.ignoresCase("read", "mac:*", machineOptions)).toBe(true)
+    expect(Permission.ignoresCase("read", "box:*", machineOptions)).toBe(false)
+    // Unknown machine prefixes fall back to Location options.caseInsensitive before host process.platform.
+    expect(Permission.ignoresCase("read", "unknown:/work/a", machineOptions)).toBe(false)
+    // Colon-bearing relative local paths are not paired-machine resources.
+    const colonRules = Permission.Policy.fromRules([
+      { action: "read", resource: "docs:v2/public/*", effect: "allow" },
+      { action: "read", resource: "mac:v2/public/*", effect: "allow" },
+    ])
+    expect(Permission.ignoresCase("read", "docs:v2/PUBLIC/secret.ts", machineOptions)).toBe(false)
+    expect(Permission.ignoresCase("read", "mac:v2/PUBLIC/secret.ts", machineOptions)).toBe(false)
+    expect(Permission.Policy.evaluate(colonRules, "read", "docs:v2/PUBLIC/secret.ts", machineOptions).effect).toBe(
+      "ask",
+    )
+    expect(Permission.Policy.evaluate(colonRules, "read", "mac:v2/PUBLIC/secret.ts", machineOptions).effect).toBe("ask")
   })
+
+  it.effect("uses each paired machine's reported OS case-sensitivity across connects and transient disconnects", () =>
+    Effect.gen(function* () {
+      const bareLayer = AppNodeBuilder.build(
+        LayerNode.group([
+          Database.node,
+          Bus.node,
+          Machines.node,
+          SessionStore.node,
+          PermissionSaved.node,
+          Agent.node,
+          PluginHooks.node,
+          Permission.node,
+        ]),
+        [
+          Location.node.replace(current),
+          Environment.node.replace(Layer.succeed(Environment.Service, Environment.bare())),
+        ],
+      )
+      yield* Effect.gen(function* () {
+        yield* setup([
+          { action: "read", resource: "mac:/Users/x/.ssh/*", effect: "deny" },
+          { action: "read", resource: "box:/work/src/*", effect: "deny" },
+          { action: "read", resource: "box:/work/src/public/*", effect: "allow" },
+        ])
+        const saved = yield* PermissionSaved.Service
+        yield* saved.add({ projectID: Project.ID.global, action: "read", resources: ["box:/outside/public/*"] })
+        // Resolve Permission.Service before workers connect so dynamic lookup (not boot snapshot) is exercised.
+        const service = yield* Permission.Service
+        const machines = yield* Machines.Service
+        const macID = yield* machines.add("mac")
+        const macWorker = yield* makeWorker({ connect: (c) => machines.connect(macID, c) }, undefined, {
+          os: "darwin",
+          home: "/Users/x",
+        })
+        yield* macWorker.restore
+        const boxID = yield* machines.add("box")
+        const boxWorker = yield* makeWorker({ connect: (c) => machines.connect(boxID, c) }, undefined, {
+          os: "linux",
+          home: "/home/x",
+        })
+        yield* boxWorker.restore
+
+        // Paired macOS worker denies uppercase variants even when the Location/host is case-sensitive.
+        expect(yield* service.ask(assertion({ resources: ["mac:/Users/x/.SSH/id_rsa"] }))).toMatchObject({
+          effect: "deny",
+        })
+        yield* macWorker.cut
+        expect(yield* service.ask(assertion({ resources: ["mac:/Users/x/.SSH/id_rsa"] }))).toMatchObject({
+          effect: "deny",
+        })
+
+        // Paired Linux worker stays case-sensitive on macOS/Windows hosts for allow exceptions and saved approvals.
+        expect(yield* service.ask(assertion({ resources: ["box:/work/src/public/readme.md"] }))).toMatchObject({
+          effect: "allow",
+        })
+        expect(yield* service.ask(assertion({ resources: ["box:/work/src/PUBLIC/secret.md"] }))).toMatchObject({
+          effect: "deny",
+        })
+        expect(yield* service.ask(assertion({ resources: ["box:/outside/public/readme.md"] }))).toMatchObject({
+          effect: "allow",
+        })
+        expect(yield* service.ask(assertion({ resources: ["box:/outside/PUBLIC/secret.md"] }))).toMatchObject({
+          effect: "ask",
+        })
+      }).pipe(Effect.provide(bareLayer))
+    }),
+  )
 
   for (const action of ["read", "edit", "external_directory"]) {
     it.effect(`asks for machine-specific ${action} rules`, () =>

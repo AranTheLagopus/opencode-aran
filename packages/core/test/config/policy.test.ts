@@ -1,9 +1,13 @@
 import { describe, expect } from "bun:test"
+import path from "node:path"
 import { Document, Event, Info, type Entry } from "@opencode/schema/config"
 import { ConfigPolicy } from "@opencode/schema/config/policy"
 import { Permission } from "@opencode/schema/permission"
 import { Config } from "@opencode/core/config"
+import { Environment, makeMemoryDriver } from "@opencode/core/environment/index"
 import { Integration } from "@opencode/core/integration"
+import { Machines } from "@opencode/core/machine/machines"
+import { Workspace } from "@opencode/core/workspace"
 import { ConfigPolicyPlugin } from "@opencode/core/config/plugin/policy"
 import { Bus } from "@opencode/core/bus"
 import { Plugin } from "@opencode/core/plugin"
@@ -20,6 +24,7 @@ import { Effect, Schema } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { waitUntil } from "../lib/eventually"
 import { testEffect } from "../lib/effect"
+import { makeWorker } from "../fixture/machine-worker"
 import { organizationPolicy } from "../fixture/policy"
 import { PluginTestLayer } from "../plugin/fixture"
 
@@ -111,6 +116,75 @@ describe("ConfigPolicyPlugin.Plugin", () => {
       yield* addPlugin([organizationPolicy([tool("deny", "read:win:C:/Secrets/*")], "Acme")])
       expect((yield* evaluate("read", ["win:c:/secrets/token.txt"])).effect).toBe("deny")
       expect((yield* evaluate("read", ["win:C:/Public/readme.md"])).effect).toBe("allow")
+    }),
+  )
+
+  it.effect("keeps unprefixed Linux sandbox tool.use file policies case-sensitive on every host", () =>
+    Effect.gen(function* () {
+      const sandbox = Environment.workspace(Workspace.ID.make("wrk_policy"), makeMemoryDriver())
+      yield* addPlugin([
+        organizationPolicy(
+          [
+            tool("deny", "read:src/*"),
+            tool("allow", "read:src/public/*"),
+            tool("deny", "read:docs:v2/*"),
+            tool("allow", "read:docs:v2/public/*"),
+          ],
+          "Acme",
+        ),
+      ]).pipe(Effect.provideService(Environment.Service, sandbox))
+      expect((yield* evaluate("read", ["src/public/readme.md"])).effect).toBe("allow")
+      expect((yield* evaluate("read", ["src/PUBLIC/secret.md"])).effect).toBe("deny")
+      expect((yield* evaluate("read", ["docs:v2/public/ok.ts"])).effect).toBe("allow")
+      expect((yield* evaluate("read", ["docs:v2/PUBLIC/secret.ts"])).effect).toBe("deny")
+    }),
+  )
+
+  it.effect("matches unprefixed Windows sandbox tool.use file policies without case on every host", () =>
+    Effect.gen(function* () {
+      const sandbox = Environment.workspace(Workspace.ID.make("wrk_win_policy"), {
+        ...makeMemoryDriver(),
+        options: { path: path.win32 },
+      })
+      yield* addPlugin([organizationPolicy([tool("deny", "read:src/secret.ts")], "Acme")]).pipe(
+        Effect.provideService(Environment.Service, sandbox),
+      )
+      expect((yield* evaluate("read", ["src/SECRET.ts"])).effect).toBe("deny")
+      expect((yield* evaluate("read", ["src/public.ts"])).effect).toBe("allow")
+    }),
+  )
+
+  it.effect("uses each paired machine's reported OS case-sensitivity for tool.use file policies", () =>
+    Effect.gen(function* () {
+      yield* addPlugin([
+        organizationPolicy(
+          [
+            tool("deny", "read:mac:/Users/x/.ssh/*"),
+            tool("deny", "read:box:/work/src/*"),
+            tool("allow", "read:box:/work/src/public/*"),
+          ],
+          "Acme",
+        ),
+      ]).pipe(Effect.provideService(Environment.Service, Environment.bare()))
+      const machines = yield* Machines.Service
+      const macID = yield* machines.add("mac")
+      const macWorker = yield* makeWorker({ connect: (c) => machines.connect(macID, c) }, undefined, {
+        os: "darwin",
+        home: "/Users/x",
+      })
+      yield* macWorker.restore
+      const boxID = yield* machines.add("box")
+      const boxWorker = yield* makeWorker({ connect: (c) => machines.connect(boxID, c) }, undefined, {
+        os: "linux",
+        home: "/home/x",
+      })
+      yield* boxWorker.restore
+
+      expect((yield* evaluate("read", ["mac:/Users/x/.SSH/id_rsa"])).effect).toBe("deny")
+      yield* macWorker.cut
+      expect((yield* evaluate("read", ["mac:/Users/x/.SSH/id_rsa"])).effect).toBe("deny")
+      expect((yield* evaluate("read", ["box:/work/src/public/readme.md"])).effect).toBe("allow")
+      expect((yield* evaluate("read", ["box:/work/src/PUBLIC/secret.md"])).effect).toBe("deny")
     }),
   )
 

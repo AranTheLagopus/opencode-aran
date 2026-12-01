@@ -6,6 +6,7 @@ import { Config } from "@opencode/core/config"
 import { Generate } from "@opencode/core/generate"
 import { Job } from "@opencode/core/job"
 import { Location } from "@opencode/core/location"
+import { Machines } from "@opencode/core/machine/machines"
 import { Model } from "@opencode/core/model"
 import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin"
@@ -20,7 +21,8 @@ import { Document, Event, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import type { ImageRequest, ImageResult } from "@opencode/schema/generate"
 import { Global } from "@opencode/util/global"
-import { Effect, Layer, Schedule, Stream } from "effect"
+import { Deferred, Effect, Layer, Schedule, Stream } from "effect"
+import { makeWorker } from "./fixture/machine-worker"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
 import { executeTool, toolIdentity } from "./lib/tool"
@@ -39,12 +41,22 @@ const fixture = {
   gate: Effect.void as Effect.Effect<void>,
   failure: undefined as Generate.Error | undefined,
   deny: undefined as string | undefined,
+  denyResource: undefined as RegExp | undefined,
 }
 
 const it = testEffect(
   makePluginTestLayer(
     permissionLayer({
-      assertNotDenied: (input) => Effect.sync(() => void fixture.checked.push(input)),
+      assertNotDenied: (input) =>
+        Effect.sync(() => void fixture.checked.push(input)).pipe(
+          Effect.andThen(
+            fixture.denyResource && input.resources.some((resource) => fixture.denyResource?.test(resource))
+              ? Effect.fail(
+                  new Permission.BlockedError({ rules: [], permission: input.action, resources: input.resources }),
+                )
+              : Effect.void,
+          ),
+        ),
       assert: (input) =>
         Effect.sync(() => void fixture.assertions.push(input)).pipe(
           Effect.andThen(
@@ -99,6 +111,7 @@ const setup = (providerID = "test") =>
     fixture.gate = Effect.void
     fixture.failure = undefined
     fixture.deny = undefined
+    fixture.denyResource = undefined
     const plugins = yield* Plugin.Service
     const sessions = yield* Session.Service
     const location = yield* Location.Service
@@ -269,6 +282,7 @@ describe("generate_image", () => {
         ["edit", ["out.png"]],
         ["read", ["in.png"]],
       ])
+      expect(fixture.checked.map((item) => [item.action, item.resources])).toEqual([["edit", ["out.png"]]])
       expect(fixture.assertions[0]?.sessionID).toBe(session.id)
 
       // Running again with the same path replaces the file, like the write tool.
@@ -319,6 +333,82 @@ describe("generate_image", () => {
     }),
   )
 
+  it.live("preserves Windows dotted directories on MIME extension changes and authorizes the changed remote path", () =>
+    Effect.gen(function* () {
+      const config = yield* Config.Test
+      yield* config.setEntries([
+        new Document({
+          type: "document",
+          info: new Info({ experimental: new ConfigExperimental.Info({ machines: true }) }),
+        }),
+      ])
+      yield* imageModel("test", "painter", (model) => {
+        model.capabilities.input = ["text", "image"]
+      })
+      const machines = yield* Machines.Service
+      const id = yield* machines.add("win")
+      const worker = yield* makeWorker({ connect: (connection) => machines.connect(id, connection) }, undefined, {
+        os: "win32",
+        home: "C:\\Users\\worker",
+        shell: "pwsh",
+      })
+      yield* worker.restore
+      const machine = yield* machines.get(id)
+      yield* machine.files.mkdir("C:\\Users\\worker\\Project.v2")
+      yield* machine.files.write("C:\\Users\\worker\\Project.v2\\in.png", Buffer.from(PNG, "base64"))
+
+      const setupResult = yield* setup()
+      fixture.result = { images: [{ type: "image", data: JPEG, mime: "image/jpeg" }] }
+
+      const result = yield* setupResult.run({
+        prompt: "a cat",
+        images: ["win:C:\\Users\\worker\\Project.v2\\in.png"],
+        path: "win:C:\\Users\\worker\\Project.v2\\out",
+      })
+      expect(result.status).toBe("completed")
+      expect(result.output).toContain("It will be saved as C:\\Users\\worker\\Project.v2\\out with the extension")
+      expect(yield* setupResult.notice(result)).toContain(
+        "Saved image: C:\\Users\\worker\\Project.v2\\out.jpg (test/painter).",
+      )
+      expect(fixture.requests[0]?.images).toEqual([{ data: PNG, mime: "image/png", name: "in.png" }])
+      expect(
+        Buffer.from((yield* machine.files.read("C:\\Users\\worker\\Project.v2\\out.jpg")).bytes).toString("base64"),
+      ).toBe(JPEG)
+      expect(yield* Effect.promise(() => fs.readdir(setupResult.directory))).toEqual([])
+
+      // Foreground authorizes target + stem once; background checks external_directory and edit against deny rules without re-prompting.
+      expect(fixture.assertions.map((item) => [item.action, item.resources])).toEqual([
+        ["generate_image", ["test/painter"]],
+        ["external_directory", ["win:C:/Users/worker/Project.v2/*"]],
+        ["edit", ["win:C:/Users/worker/Project.v2/out"]],
+        ["external_directory", ["win:C:/Users/worker/Project.v2/*"]],
+        ["read", ["win:C:/Users/worker/Project.v2/in.png"]],
+      ])
+      expect(fixture.checked.map((item) => [item.action, item.resources])).toEqual([
+        ["external_directory", ["win:C:/Users/worker/Project.v2/*"]],
+        ["edit", ["win:C:/Users/worker/Project.v2/out.jpg"]],
+      ])
+
+      // Replacing an existing remote file under the detected extension prompts edit on out.jpg without re-prompting external_directory.
+      fixture.assertions.length = 0
+      fixture.checked.length = 0
+      const again = yield* setupResult.run({
+        prompt: "a cat",
+        path: "win:C:\\Users\\worker\\Project.v2\\out",
+      })
+      yield* setupResult.notice(again)
+      expect(fixture.assertions.map((item) => [item.action, item.resources, item.save])).toEqual([
+        ["generate_image", ["test/painter"], ["*"]],
+        ["external_directory", ["win:C:/Users/worker/Project.v2/*"], ["win:C:/Users/worker/Project.v2/*"]],
+        ["edit", ["win:C:/Users/worker/Project.v2/out"], ["win:*"]],
+        ["edit", ["win:C:/Users/worker/Project.v2/out.jpg"], ["win:*"]],
+      ])
+      expect(fixture.checked.map((item) => [item.action, item.resources])).toEqual([
+        ["external_directory", ["win:C:/Users/worker/Project.v2/*"]],
+      ])
+    }),
+  )
+
   it.live("reports a failed generation in the completion notice", () =>
     Effect.gen(function* () {
       yield* imageModel("test", "painter")
@@ -356,12 +446,78 @@ describe("generate_image", () => {
   it.live("starts no job when a permission is denied", () =>
     Effect.gen(function* () {
       yield* imageModel("test", "painter")
-      const { run } = yield* setup()
+      const { run, notice, directory } = yield* setup()
       fixture.deny = "edit"
       const result = yield* run({ prompt: "x", path: "out.png" })
       expect(result.status).toBe("error")
       expect(fixture.assertions.map((item) => item.action)).toEqual(["generate_image", "edit"])
       expect(fixture.requests).toEqual([])
+
+      // Workspace-root path ("." -> directory + ".png") catches the parent external directory in the foreground before any paid call.
+      fixture.assertions.length = 0
+      fixture.deny = "external_directory"
+      const escaped = yield* run({ prompt: "x", path: "." })
+      expect(escaped.status).toBe("error")
+      expect(fixture.assertions.map((item) => [item.action, item.resources])).toEqual([
+        ["generate_image", ["test/painter"]],
+        ["external_directory", [path.join(path.dirname(directory), "*").replaceAll("\\", "/")]],
+      ])
+      expect(fixture.requests).toEqual([])
+
+      // A single foreground "once" approval for an external output directory completes without a second background prompt.
+      fixture.assertions.length = 0
+      fixture.checked.length = 0
+      fixture.deny = undefined
+      const global = yield* Global.Service
+      const outsideDir = yield* Effect.promise(() => fs.mkdtemp(path.join(global.tmp, "outside-once-")))
+      yield* Effect.addFinalizer(() => Effect.promise(() => fs.rm(outsideDir, { recursive: true, force: true })))
+      fixture.result = { images: [{ type: "image", data: JPEG, mime: "image/jpeg" }] }
+      const release = yield* Deferred.make<void>()
+      fixture.gate = Deferred.await(release)
+      const externalOut = path.join(outsideDir, "out")
+      const onceResult = yield* run({ prompt: "x", path: externalOut })
+      expect(onceResult.status).toBe("completed")
+      // Simulate a "once" approval where any second external_directory prompt in the background job is rejected.
+      fixture.deny = "external_directory"
+      yield* Deferred.succeed(release, undefined)
+      expect(yield* notice(onceResult)).toContain(`Saved image: ${externalOut}.jpg (test/painter).`)
+      expect(
+        fixture.assertions.filter((item) => item.action === "external_directory").map((item) => item.resources),
+      ).toEqual([[path.join(outsideDir, "*").replaceAll("\\", "/")]])
+      expect(fixture.checked.map((item) => [item.action, item.resources])).toEqual([
+        ["external_directory", [path.join(outsideDir, "*").replaceAll("\\", "/")]],
+        ["edit", [`${externalOut}.jpg`.replaceAll("\\", "/")]],
+      ])
+
+      // Exact-target output (file === target.absolute) also re-checks external_directory and edit against deny rules without re-prompting.
+      fixture.assertions.length = 0
+      fixture.checked.length = 0
+      fixture.deny = undefined
+      fixture.result = { images: [{ type: "image", data: PNG, mime: "image/png" }] }
+      const releaseExact = yield* Deferred.make<void>()
+      fixture.gate = Deferred.await(releaseExact)
+      const exactExternal = `${externalOut}-exact.png`
+      const exactResult = yield* run({ prompt: "x", path: exactExternal })
+      expect(exactResult.status).toBe("completed")
+      fixture.deny = "external_directory"
+      yield* Deferred.succeed(releaseExact, undefined)
+      expect(yield* notice(exactResult)).toContain(`Saved image: ${exactExternal} (test/painter).`)
+      expect(fixture.checked.map((item) => [item.action, item.resources])).toEqual([
+        ["external_directory", [path.join(outsideDir, "*").replaceAll("\\", "/")]],
+        ["edit", [exactExternal.replaceAll("\\", "/")]],
+      ])
+
+      fixture.assertions.length = 0
+      fixture.checked.length = 0
+      fixture.deny = undefined
+      const releaseDenied = yield* Deferred.make<void>()
+      fixture.gate = Deferred.await(releaseDenied)
+      const deniedExact = yield* run({ prompt: "x", path: "exact-denied.png" })
+      expect(deniedExact.status).toBe("completed")
+      fixture.denyResource = /^exact-denied\.png$/
+      yield* Deferred.succeed(releaseDenied, undefined)
+      expect(yield* notice(deniedExact)).toContain("Permission denied: edit")
+      expect(yield* Effect.promise(() => Bun.file(path.join(directory, "exact-denied.png")).exists())).toBe(false)
     }),
   )
 

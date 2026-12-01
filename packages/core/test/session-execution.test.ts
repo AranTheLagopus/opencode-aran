@@ -26,12 +26,24 @@ import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { Shell } from "@opencode/core/shell"
+import path from "node:path"
 import { BlobStore } from "@opencode/core/blob-store"
+import { Environments } from "@opencode/core/environment/environments"
 import { Environment } from "@opencode/core/environment/index"
+import { FileAccess } from "@opencode/core/file-access"
+import { Flag } from "@opencode/core/flag"
+import { Location } from "@opencode/core/location"
+import { Machines } from "@opencode/core/machine/machines"
+import { Permission } from "@opencode/core/permission"
+import { PermissionSaved } from "@opencode/core/permission/saved"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { Tool } from "@opencode/core/tool"
+import { VideoGenerateTool } from "@opencode/core/tool/plugin/video-generate"
 import { VideoGeneration } from "@opencode/core/video-generation"
 import { VideoID } from "@opencode/schema/generate"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
+import { location } from "./fixture/location"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { Agent } from "@opencode/core/agent"
 import { ID } from "@opencode/core/model"
@@ -1138,6 +1150,257 @@ describe("SessionRestart background recovery", () => {
     }),
   )
 
+  it.live(
+    "recovers remote and multi-video jobs onto their target environment and enforces derived-output permissions after restart",
+    () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const bus = yield* Bus.Service
+        const store = yield* SessionStore.Service
+        const sessions = yield* Session.Service
+        const allowedSession = Session.ID.make("ses_video_remote_ok")
+        const primaryEditDeniedSession = Session.ID.make("ses_video_remote_primary_edit_deny")
+        const editDeniedSession = Session.ID.make("ses_video_remote_edit_deny")
+        const externalDeniedSession = Session.ID.make("ses_video_cwd_ext_deny")
+        yield* seedSessions(database, [allowedSession], {
+          permission: [{ action: "*", resource: "*", effect: "allow" }],
+        })
+        yield* seedSessions(database, [primaryEditDeniedSession], {
+          permission: [
+            { action: "*", resource: "*", effect: "allow" },
+            { action: "edit", resource: "gpu:/tmp/denied-primary.mp4", effect: "deny" },
+          ],
+        })
+        yield* seedSessions(database, [editDeniedSession], {
+          permission: [
+            { action: "*", resource: "*", effect: "allow" },
+            { action: "edit", resource: "gpu:/tmp/*-1.mp4", effect: "deny" },
+          ],
+        })
+        yield* seedSessions(database, [externalDeniedSession], {
+          permission: [
+            { action: "*", resource: "*", effect: "allow" },
+            { action: "external_directory", resource: "/*", effect: "deny" },
+          ],
+        })
+
+        const directory = (yield* tmpdirScoped("opencode-video-remote-restart-")).path
+        const hostDriver = Environment.makeMemoryDriver()
+        const hostFiles = Environment.makeFiles(hostDriver)
+        const hostEnvironment = Environment.make(Environment.localID, hostDriver, { local: true })
+        const remoteID = Environment.ID.make("gpu")
+        const remoteDriver = Environment.makeMemoryDriver()
+        const remoteFiles = Environment.makeFiles(remoteDriver)
+        const remoteEnvironment = Environment.make(remoteID, remoteDriver, { path: path.posix })
+        const environments = Environments.Service.of({
+          get: (id) => Effect.succeed(id === remoteID ? remoteEnvironment : hostEnvironment),
+          lookup: (id) =>
+            id === remoteID ? Effect.succeed(remoteEnvironment) : Effect.fail(new Machines.NotFound({ machine: id })),
+          has: (id) => Effect.succeed(id === Environment.localID || id === remoteID),
+          availability: () => Effect.succeed({ _tag: "Ready" }),
+        })
+
+        const postScope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(postScope, Exit.void))
+        const services = yield* Layer.buildWithScope(
+          AppNodeBuilder.build(
+            LayerNode.group([
+              BlobStore.node,
+              FSUtil.node,
+              Environment.node,
+              Environments.node,
+              FileAccess.node,
+              Permission.node,
+              Agent.node,
+              PermissionSaved.node,
+              PluginHooks.node,
+            ]),
+            [
+              Global.node.replace(Global.layerWith({ data: directory, config: directory })),
+              Database.node.replace(Layer.succeed(Database.Service, database)),
+              Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+              SessionStore.node.replace(Layer.succeed(SessionStore.Service, store)),
+              Environment.node.replace(Layer.succeed(Environment.Service, hostEnvironment)),
+              Environments.node.replace(Layer.succeed(Environments.Service, environments)),
+              Location.node.replace(
+                Layer.succeed(
+                  Location.Service,
+                  Location.Service.of(location({ directory: AbsolutePath.make("/project") })),
+                ),
+              ),
+              Flag.node.replace(Flag.testLayer([], { overrides: "machines" })),
+            ],
+          ),
+          postScope,
+        )
+        const blobs = Context.get(services, BlobStore.Service)
+        const access = Context.get(services, FileAccess.Service)
+        const permission = Context.get(services, Permission.Service)
+        const blob0 = yield* blobs.write(Stream.make(Uint8Array.of(1, 0)))
+        const blob1 = yield* blobs.write(Stream.make(Uint8Array.of(1, 1)))
+        const blob2 = yield* blobs.write(Stream.make(Uint8Array.of(1, 2)))
+
+        const preScope = yield* Scope.make()
+        const preJobs = yield* Job.make.pipe(Effect.provideService(Scope.Scope, preScope))
+        const preVideos = VideoGeneration.Service.of({
+          start: () => Effect.die("unused"),
+          get: () => Effect.die("unused"),
+          wait: () => Effect.never,
+          cancel: () => Effect.void,
+        })
+        const allowedID = VideoID.create()
+        const primaryEditDeniedID = VideoID.create()
+        const editDeniedID = VideoID.create()
+        const externalDeniedID = VideoID.create()
+
+        const startTracked = (input: {
+          readonly sessionID: Session.ID
+          readonly videoID: VideoID
+          readonly path: string
+          readonly files: Environment.Files
+          readonly base: Environment.Place
+          readonly authorizedExternal: ReadonlyArray<string>
+        }) =>
+          VideoGenerateTool.track({
+            jobs: preJobs,
+            sessions,
+            videos: preVideos,
+            blobs,
+            files: input.files,
+            scope: preScope,
+            notificationID: SessionMessage.ID.create(),
+            sessionID: input.sessionID,
+            videoID: input.videoID,
+            path: input.path,
+            authorization: {
+              access,
+              permission,
+              context: {
+                sessionID: input.sessionID,
+                agent: Agent.defaultID,
+                messageID: SessionMessage.ID.create(),
+                id: Tool.CallID.make(`call_${input.videoID}`),
+              },
+              base: input.base,
+              authorizedExternal: new Set(input.authorizedExternal),
+            },
+          })
+
+        yield* startTracked({
+          sessionID: allowedSession,
+          videoID: allowedID,
+          path: "/tmp/out.mp4",
+          files: remoteFiles,
+          base: { absolute: AbsolutePath.make("/tmp"), environment: { id: remoteID } },
+          authorizedExternal: ["gpu:/tmp/*"],
+        })
+        yield* startTracked({
+          sessionID: primaryEditDeniedSession,
+          videoID: primaryEditDeniedID,
+          path: "/tmp/denied-primary.mp4",
+          files: remoteFiles,
+          base: { absolute: AbsolutePath.make("/tmp"), environment: { id: remoteID } },
+          authorizedExternal: ["gpu:/tmp/*"],
+        })
+        yield* startTracked({
+          sessionID: editDeniedSession,
+          videoID: editDeniedID,
+          path: "/tmp/denied.mp4",
+          files: remoteFiles,
+          base: { absolute: AbsolutePath.make("/tmp"), environment: { id: remoteID } },
+          authorizedExternal: ["gpu:/tmp/*"],
+        })
+        // /project is internal via worktree and /project-1 via CurrentWorkingDirectory, so authorizedExternal is empty;
+        // index 1 (/project-1) only passes after restart if cwd was persisted and restored, while index 2 (/project-2)
+        // lands outside both and must be rejected by external_directory.
+        yield* startTracked({
+          sessionID: externalDeniedSession,
+          videoID: externalDeniedID,
+          path: "/project",
+          files: hostFiles,
+          base: { absolute: AbsolutePath.make("/"), environment: { id: Environment.localID } },
+          authorizedExternal: [],
+        }).pipe(
+          Effect.provideService(Environment.CurrentWorkingDirectory, {
+            absolute: AbsolutePath.make("/project-1"),
+            environment: hostEnvironment,
+          }),
+        )
+
+        // Tear down the pre-restart registry while all three jobs are still running in SQLite.
+        yield* Scope.close(preScope, Exit.void)
+
+        const restarted = yield* Job.make.pipe(Effect.provideService(Scope.Scope, postScope))
+        const postVideos = VideoGeneration.Service.of({
+          start: () => Effect.die("a recovered video must not be submitted again"),
+          get: () => Effect.die("unused"),
+          wait: (id) =>
+            Effect.succeed({
+              id,
+              status: "completed" as const,
+              blobs:
+                id === primaryEditDeniedID ? [blob0] : id === externalDeniedID ? [blob0, blob1, blob2] : [blob0, blob1],
+            }),
+          cancel: () => Effect.die("unused"),
+        })
+        const locationLayer = Layer.mergeAll(
+          Layer.succeedContext(services),
+          Layer.succeed(VideoGeneration.Service, postVideos),
+        )
+        const context = yield* buildExecution(
+          postScope,
+          () => Effect.void,
+          undefined,
+          restarted,
+          undefined,
+          locationLayer,
+        )
+        yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+
+        yield* Effect.forEach(
+          [allowedID, primaryEditDeniedID, editDeniedID, externalDeniedID],
+          (id) => restarted.wait({ id }),
+          {
+            discard: true,
+          },
+        )
+        const noticeFor = (sessionID: Session.ID) =>
+          SessionInbox.list(database.db, sessionID).pipe(
+            Effect.map((inbox) => inbox.flatMap((item) => (item.type === "synthetic" ? [item.payload.text] : []))),
+            Effect.repeat({ until: (texts) => texts.length === 1, schedule: Schedule.spaced("5 millis") }),
+            Effect.timeout("10 seconds"),
+          )
+
+        expect(yield* noticeFor(allowedSession)).toEqual([
+          `<background-result kind="video" id="${allowedID}" state="completed">\nVideo request finished. Saved 2 videos: /tmp/out.mp4, /tmp/out-1.mp4.\n</background-result>`,
+        ])
+        expect((yield* remoteFiles.read("/tmp/out.mp4")).bytes).toEqual(Uint8Array.of(1, 0))
+        expect((yield* remoteFiles.read("/tmp/out-1.mp4")).bytes).toEqual(Uint8Array.of(1, 1))
+        expect(yield* Environment.exists(hostFiles, "/tmp/out.mp4")).toBe(false)
+        expect(yield* Environment.exists(hostFiles, "/tmp/out-1.mp4")).toBe(false)
+
+        const [primaryEditNotice] = yield* noticeFor(primaryEditDeniedSession)
+        expect(primaryEditNotice).toContain(`id="${primaryEditDeniedID}" state="error"`)
+        expect(primaryEditNotice).toContain("Permission denied: edit")
+        expect(yield* Environment.exists(remoteFiles, "/tmp/denied-primary.mp4")).toBe(false)
+        expect(yield* Environment.exists(hostFiles, "/tmp/denied-primary.mp4")).toBe(false)
+
+        const [editNotice] = yield* noticeFor(editDeniedSession)
+        expect(editNotice).toContain(`id="${editDeniedID}" state="error"`)
+        expect(editNotice).toContain("Permission denied: edit")
+        expect(yield* Environment.exists(remoteFiles, "/tmp/denied-1.mp4")).toBe(false)
+        expect(yield* Environment.exists(hostFiles, "/tmp/denied.mp4")).toBe(false)
+        expect(yield* Environment.exists(hostFiles, "/tmp/denied-1.mp4")).toBe(false)
+
+        const [externalNotice] = yield* noticeFor(externalDeniedSession)
+        expect(externalNotice).toContain(`id="${externalDeniedID}" state="error"`)
+        expect(externalNotice).toContain("Permission denied: external_directory")
+        expect((yield* hostFiles.read("/project")).bytes).toEqual(Uint8Array.of(1, 0))
+        expect((yield* hostFiles.read("/project-1")).bytes).toEqual(Uint8Array.of(1, 1))
+        expect(yield* Environment.exists(hostFiles, "/project-2")).toBe(false)
+      }),
+  )
+
   for (const delivered of [false, true]) {
     it.effect(`does not duplicate a shell notification already ${delivered ? "delivered" : "admitted"}`, () =>
       Effect.gen(function* () {
@@ -2162,7 +2425,9 @@ function seedInbox(
 function seedSessions(
   database: Database.Service["Service"],
   sessionIDs: ReadonlyArray<Session.ID>,
-  values: Partial<Pick<typeof SessionTable.$inferInsert, "time_suspended" | "resume_attempts" | "parent_id">> = {},
+  values: Partial<
+    Pick<typeof SessionTable.$inferInsert, "time_suspended" | "resume_attempts" | "parent_id" | "permission">
+  > = {},
 ) {
   return Effect.gen(function* () {
     yield* database.db

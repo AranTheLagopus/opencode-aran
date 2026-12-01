@@ -1,16 +1,22 @@
 export * as SessionRestart from "./restart.js"
 
+import path from "node:path"
 import { Cause, Context, Effect, Layer, Option, Schema } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { eq } from "drizzle-orm"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { ID } from "@opencode/schema/shell"
+import { Agent } from "../../agent.js"
 import { BlobStore } from "../../blob-store.js"
 import { Bus } from "../../bus.js"
 import { Database } from "../../database/database.js"
+import { Environments } from "../../environment/environments.js"
 import { Environment } from "../../environment/index.js"
+import { FileAccess } from "../../file-access.js"
 import { Instance } from "../../instance/service.js"
 import { Job } from "../../job.js"
+import { Permission } from "../../permission.js"
+import { AbsolutePath } from "../../schema.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
 import { CodeModeJob } from "../../codemode/job.js"
 import { Session } from "../../session.js"
@@ -232,31 +238,87 @@ export const layer = (options?: Options) =>
       ) {
         if (background.status !== "running") return yield* recoverToolJob(background, recovery)
         const session = yield* store.get(recovery.sessionID)
-        const services = session
-          ? yield* Effect.all([
-              Effect.serviceOption(VideoGeneration.Service),
-              Effect.serviceOption(BlobStore.Service),
-              Effect.serviceOption(Environment.Service),
-            ]).pipe(
-              Effect.map((found) => Option.all(found)),
-              instances.provide(session),
-              Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed(Option.none())),
-            )
-          : Option.none()
+        if (!session) return yield* recoverToolJob(background, recovery)
+        if (!recovery.target) {
+          const services = yield* Effect.all([
+            Effect.serviceOption(VideoGeneration.Service),
+            Effect.serviceOption(BlobStore.Service),
+            Effect.serviceOption(Environment.Service),
+          ]).pipe(
+            Effect.map((found) => Option.all(found)),
+            instances.provide(session),
+            Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed(Option.none())),
+          )
+          if (Option.isNone(services)) return yield* recoverToolJob(background, recovery)
+          const [videos, blobs, environment] = services.value
+          return yield* VideoGenerateTool.track({
+            jobs,
+            sessions: notices,
+            videos,
+            blobs,
+            files: environment.files,
+            scope,
+            notificationID: background.notificationID,
+            sessionID: recovery.sessionID,
+            videoID: recovery.videoID,
+            path: recovery.path,
+          })
+        }
+        const target = recovery.target
+        const services = yield* Effect.all([
+          Effect.serviceOption(VideoGeneration.Service),
+          Effect.serviceOption(BlobStore.Service),
+          Effect.serviceOption(Environment.Service),
+          Effect.serviceOption(Environments.Service),
+          Effect.serviceOption(FileAccess.Service),
+          Effect.serviceOption(Permission.Service),
+        ]).pipe(
+          Effect.map((found) => Option.all(found)),
+          instances.provide(session),
+          Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed(Option.none())),
+        )
         if (Option.isNone(services)) return yield* recoverToolJob(background, recovery)
-        const [videos, blobs, environment] = services.value
-        yield* VideoGenerateTool.track({
+        const [videos, blobs, environment, environments, access, permission] = services.value
+        const targetEnvironment =
+          target.environmentID === environment.id ? environment : yield* environments.get(target.environmentID)
+        const targetPath = /^[A-Za-z]:[\\/]|^\\\\/.test(recovery.path) ? path.win32 : targetEnvironment.path
+        const cwd = target.cwd
+          ? {
+              absolute: target.cwd.absolute,
+              environment:
+                target.cwd.environment.id === environment.id
+                  ? environment
+                  : yield* environments.get(target.cwd.environment.id),
+            }
+          : undefined
+        const resume = VideoGenerateTool.track({
           jobs,
           sessions: notices,
           videos,
           blobs,
-          files: environment.files,
+          files: targetEnvironment.files,
           scope,
           notificationID: background.notificationID,
           sessionID: recovery.sessionID,
           videoID: recovery.videoID,
           path: recovery.path,
+          authorization: {
+            access,
+            permission,
+            context: {
+              sessionID: recovery.sessionID,
+              agent: target.agent ?? session.agent ?? Agent.defaultID,
+              messageID: target.messageID,
+              id: target.callID,
+            },
+            base: {
+              absolute: AbsolutePath.make(targetPath.dirname(recovery.path)),
+              environment: { id: target.environmentID },
+            },
+            authorizedExternal: new Set(target.authorizedExternal),
+          },
         })
+        yield* cwd ? Effect.provideService(resume, Environment.CurrentWorkingDirectory, cwd) : resume
       })
 
       // The Shell of a session's Location, booted so it takes back the commands the daemon still runs for it.

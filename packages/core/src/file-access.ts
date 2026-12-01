@@ -33,7 +33,7 @@ export interface ExternalDirectoryAuthorization {
   /** Lexical directory used as the external approval boundary. */
   readonly directory: AbsolutePath
   readonly resource: string
-  readonly save: string
+  readonly save?: string
 }
 
 export interface Target {
@@ -47,6 +47,10 @@ export interface Target {
   readonly machine?: Environment.ID
 }
 
+const hasSave = (
+  item: ExternalDirectoryAuthorization,
+): item is ExternalDirectoryAuthorization & { readonly save: string } => item.save !== undefined
+
 export function externalDirectoryRequest(targets: readonly Target[]) {
   const external = Array.dedupeWith(
     targets.flatMap((target) => (target.externalDirectory ? [target.externalDirectory] : [])),
@@ -56,7 +60,7 @@ export function externalDirectoryRequest(targets: readonly Target[]) {
   return {
     action: "external_directory",
     resources: external.map((item) => item.resource),
-    save: external.map((item) => item.save),
+    save: external.every(hasSave) ? external.map((item) => item.save) : undefined,
   }
 }
 
@@ -92,7 +96,7 @@ export interface Interface {
     targets: readonly Target[],
     context: Invocation,
     metadata?: Permission.AssertInput["metadata"],
-  ) => Effect.Effect<void, Permission.Error | SessionErrors.NotFoundError>
+  ) => Effect.Effect<void, Environment.Failed | Permission.Error | SessionErrors.NotFoundError>
   /** Resolve a read target and obtain external-directory approval before read approval. */
   readonly authorizeRead: (
     file: string,
@@ -276,20 +280,29 @@ const layer = Layer.effect(
           environment,
         } satisfies Target
       }
+      // Never wake a cold/lazy sandbox Location just to stat the approval boundary before permission is granted.
+      const ready =
+        environment.available &&
+        (environment.local || (yield* environments.availability(environment.id))._tag === "Ready")
       const type =
         input.kind ??
-        (yield* Environment.typeFollowing(environment.files, absolute).pipe(
-          Effect.catchTag("Environment.NotFound", () => Effect.undefined),
-        ))
-      const directory = AbsolutePath.make(type === "directory" ? absolute : rules.dirname(absolute))
+        (ready
+          ? yield* Environment.typeFollowing(environment.files, absolute).pipe(
+              Effect.catchTag("Environment.NotFound", () => Effect.undefined),
+            )
+          : undefined)
+      const narrowCold = !ready && type === undefined
+      const directory = AbsolutePath.make(type === "directory" || narrowCold ? absolute : rules.dirname(absolute))
+      const contents = format(narrowCold ? absolute : rules.join(directory, "*"))
+      const root = ready ? yield* Project.root({ exists }, directory, undefined, rules) : undefined
       return {
         absolute,
         resource: format(absolute),
         externalDirectory: {
           action: "external_directory",
           directory,
-          resource: format(rules.join(directory, "*")),
-          save: format(rules.join((yield* Project.root({ exists }, directory, undefined, rules)) ?? directory, "*")),
+          resource: contents,
+          ...(narrowCold ? {} : { save: root ? format(rules.join(root, "*")) : contents }),
         },
         environment,
       } satisfies Target
@@ -338,9 +351,49 @@ const layer = Layer.effect(
       return {
         absolute: targetPlace.absolute,
         resource: resource(targetPlace.absolute),
-        externalDirectory: { action: "external_directory", directory, resource: contents, save: contents },
+        externalDirectory: {
+          action: "external_directory",
+          directory,
+          resource: contents,
+          ...(narrowCold ? {} : { save: contents }),
+        },
         environment: targetEnvironment,
         machine: targetPlace.environment.id,
+      } satisfies Target
+    })
+
+    const warmExternalTarget = Effect.fnUntraced(function* (target: Target) {
+      const rules = target.environment.path
+      const type = yield* Environment.typeFollowing(target.environment.files, target.absolute).pipe(
+        Effect.catchTag("Environment.NotFound", () => Effect.undefined),
+      )
+      const directory = AbsolutePath.make(type === "directory" ? target.absolute : rules.dirname(target.absolute))
+      if (target.machine !== undefined) {
+        const contents = EnvironmentPath.resource(target.machine, rules.join(directory, "*"), rules)
+        return {
+          ...target,
+          externalDirectory: { action: "external_directory", directory, resource: contents, save: contents },
+        } satisfies Target
+      }
+      const format = (value: string) => (rules === path.win32 ? slash(value) : value)
+      const contents = format(rules.join(directory, "*"))
+      const root =
+        target.environment.id === environment.id
+          ? yield* Project.root(
+              { exists: (file: string) => Environment.exists(target.environment.files, file) },
+              directory,
+              undefined,
+              rules,
+            )
+          : undefined
+      return {
+        ...target,
+        externalDirectory: {
+          action: "external_directory",
+          directory,
+          resource: contents,
+          save: root ? format(rules.join(root, "*")) : contents,
+        },
       } satisfies Target
     })
 
@@ -351,11 +404,31 @@ const layer = Layer.effect(
     ) {
       const request = externalDirectoryRequest(targets)
       if (!request) return
-      yield* permission.assert({
+      const coldInput = {
         ...request,
         ...(metadata === undefined ? {} : { metadata }),
         ...Permission.invocation(context),
-      })
+      }
+      const narrowed = targets.filter(
+        (target) =>
+          target.externalDirectory !== undefined &&
+          target.externalDirectory.save === undefined &&
+          target.environment.available,
+      )
+      if (narrowed.length === 0) {
+        yield* permission.assert(coldInput)
+        return
+      }
+      const preAllowed = yield* permission.allows(coldInput)
+      yield* permission.assert(coldInput)
+      const warmRequest = externalDirectoryRequest(yield* Effect.forEach(narrowed, warmExternalTarget))
+      if (!warmRequest) return
+      const warmInput = {
+        ...warmRequest,
+        ...(metadata === undefined ? {} : { metadata }),
+        ...Permission.invocation(context),
+      }
+      yield* preAllowed ? permission.assert(warmInput) : permission.assertNotDenied(warmInput)
     })
 
     const authorizeRead = Effect.fn("FileAccess.authorizeRead")(function* (
