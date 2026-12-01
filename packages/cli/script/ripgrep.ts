@@ -2,7 +2,7 @@ import { $ } from "bun"
 import { createHash } from "node:crypto"
 import { mkdir, rm } from "node:fs/promises"
 import path from "node:path"
-import { PLATFORM, VERSION } from "../../core/src/ripgrep/release"
+import { extraction, PLATFORM, VERSION } from "../../core/src/ripgrep/release"
 
 // ripgrep is dual-licensed under the Unlicense and MIT, so the release executables can carry it unmodified.
 export async function resolveRipgrep(target: { readonly os: string; readonly arch: string; readonly abi?: "musl" }) {
@@ -30,8 +30,8 @@ export async function resolveRipgrep(target: { readonly os: string; readonly arc
   await mkdir(directory, { recursive: true })
   const archive = path.join(directory, filename)
   await Bun.write(archive, bytes)
-  if (config.extension === "zip") await $`unzip -oq ${archive} -d ${directory}`
-  else await $`tar -xzf ${archive} -C ${directory}`
+  const command = extraction(archive, directory, config.extension)
+  await $`${command.command} ${command.args}`.cwd(directory)
   await rm(archive)
   if (!(await Bun.file(executable).exists())) throw new Error(`${filename} did not contain ${executable}`)
   return executable

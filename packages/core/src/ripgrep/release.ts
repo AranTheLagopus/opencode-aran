@@ -1,3 +1,5 @@
+import path from "path"
+
 export const VERSION = "15.2.0"
 // SHA-256 of each release asset, from the `<asset>.sha256` files published with ripgrep 15.2.0. Release assets
 // can be replaced after publication, so a download is only written and run when it matches the pinned hash.
@@ -43,3 +45,18 @@ export const PLATFORM = {
     sha256: "71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5",
   },
 } as const
+
+// The command that unpacks a release asset into `dir`, run with `dir` as its working directory, on this host.
+// Windows hosts use the bsdtar in System32 (Windows 10 1803+), not PowerShell, which policy can block. Git's GNU
+// tar can come first on PATH, can't read zip and takes "C:" for a remote host, so the system copy is called by
+// path. bsdtar decodes its arguments in the ANSI code page, so it only sees the archive's ASCII name: a profile path
+// such as C:\Users\用户 would otherwise reach it as C:\Users\??.
+export function extraction(archive: string, dir: string, extension: "zip" | "tar.gz") {
+  if (process.platform === "win32")
+    return {
+      command: path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe"),
+      args: ["-xf", path.relative(dir, archive)],
+    }
+  if (extension === "zip") return { command: "unzip", args: ["-oq", archive, "-d", dir] }
+  return { command: "tar", args: ["-xzf", archive, "-C", dir] }
+}
