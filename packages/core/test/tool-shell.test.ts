@@ -1136,28 +1136,18 @@ describe("ShellTool", () => {
   )
 
   productionIt.live(
-    "appends the ripgrep directory to PATH once",
+    "appends the ripgrep directory to PATH",
     () =>
       withTempDir((tmp) => {
         reset()
         return withSession(tmp.path, (registry) =>
           Effect.gen(function* () {
             const command = isWindows ? "[Console]::Out.Write($env:PATH)" : 'printf %s "$PATH"'
-            const first = yield* executeTool(registry, call({ command }))
-            const sessions = yield* Session.Service
-            yield* sessions.environment({
-              sessionID,
-              variables: { PATH: [ripgrepDirectory, process.env.PATH].join(path.delimiter) },
-            })
-            const second = yield* executeTool(registry, call({ command }, "call-shell-2"))
+            const settled = yield* executeTool(registry, call({ command }))
 
-            expect(first.status).toBe("completed")
-            const entries = (settled: typeof first) => {
-              const part = settled.content?.[0]
-              return part?.type === "text" ? part.text.split(path.delimiter) : []
-            }
-            expect(entries(first).at(-1)).toBe(ripgrepDirectory)
-            expect(entries(second).filter((entry) => entry === ripgrepDirectory)).toHaveLength(1)
+            expect(settled.status).toBe("completed")
+            const part = settled.content?.[0]
+            expect(part?.type === "text" ? part.text.split(path.delimiter).at(-1) : undefined).toBe(ripgrepDirectory)
           }),
         )
       }),

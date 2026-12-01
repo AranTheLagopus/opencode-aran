@@ -473,16 +473,8 @@ export const Plugin = {
                       stoppedBeforeStart,
                     ),
                   )
-                  // The rg the grep and glob tools use, so the model's commands can run it even without a system copy.
-                  // Never downloaded here, so a command doesn't wait on the network; without one it still runs, and
-                  // resolution reports some failures as defects.
-                  const rg = target.environment.local
-                    ? yield* ripgrep.installed.pipe(
-                        Effect.map(Option.fromUndefinedOr),
-                        Effect.orElseSucceed(() => Option.none<string>()),
-                        Effect.catchDefect(() => Effect.succeed(Option.none<string>())),
-                      )
-                    : Option.none<string>()
+                  // The rg the grep and glob tools use, if already there; the shell never downloads it.
+                  const rg = target.environment.local ? yield* ripgrep.installed : undefined
                   const info = yield* shell.create(
                     {
                       command: input.command,
@@ -512,13 +504,12 @@ export const Plugin = {
                         invocation.env.AI_AGENT ||= "opencode"
                         invocation.env.OPENCODE_SESSION_ID = context.sessionID
                         // Appended, so an rg already on the user's PATH still wins, as it does for the search tools.
-                        if (Option.isSome(rg)) {
+                        if (rg) {
                           const key =
                             Object.keys(invocation.env).find((name) => name.toUpperCase() === "PATH") ?? "PATH"
-                          const entries = (invocation.env[key] ?? "").split(path.delimiter).filter(Boolean)
-                          const directory = path.dirname(rg.value)
-                          if (!entries.includes(directory))
-                            invocation.env[key] = [...entries, directory].join(path.delimiter)
+                          invocation.env[key] = [invocation.env[key], path.dirname(rg)]
+                            .filter(Boolean)
+                            .join(path.delimiter)
                         }
                         // Asking for permission can take a while; a stop then ends the call before any command starts.
                         finalTimeout = yield* restore(

@@ -17,7 +17,7 @@ export namespace RipgrepBinary {
   interface Interface {
     readonly filepath: Effect.Effect<string, Error>
     /** The rg `filepath` finds without downloading one, if any. */
-    readonly installed: Effect.Effect<string | undefined, Error>
+    readonly installed: Effect.Effect<string | undefined>
   }
 
   export class Service extends Context.Service<Service, Interface>()("@opencode/RipgrepBinary") {}
@@ -131,7 +131,13 @@ export namespace RipgrepBinary {
       return Service.of({
         filepath,
         // With a bundled copy `filepath` never downloads; without one, only what is already there is used.
-        installed: bundled ? filepath : existing,
+        // Any failure, defects included, reads as no copy.
+        installed: Effect.gen(function* () {
+          return bundled ? yield* filepath : yield* existing
+        }).pipe(
+          Effect.orElseSucceed(() => undefined),
+          Effect.catchDefect(() => Effect.succeed(undefined)),
+        ),
       })
     }),
   )
