@@ -127,7 +127,7 @@ const layer = Layer.effect(
           payload: destination,
           delivery: input.delivery ?? "steer",
         })
-        yield* admission.serialized(
+        const outcome = yield* admission.serialized(
           input.sessionID,
           Effect.gen(function* () {
             const latest = yield* get(input.sessionID)
@@ -143,19 +143,24 @@ const layer = Layer.effect(
               )
               const moved = [SessionEvent.Moved, { sessionID: input.sessionID, ...destination }] as const
               const first = cancellations[0]
-              if (!first) return yield* bus.publish(...moved).pipe(Effect.asVoid)
-              return yield* bus.publishAll([first, ...cancellations.slice(1), moved])
+              if (!first) yield* bus.publish(...moved)
+              else yield* bus.publishAll([first, ...cancellations.slice(1), moved])
+              return "moved" as const
             }
             yield* admission
               .admit({
                 id: SessionMessage.ID.create(),
                 sessionID: input.sessionID,
                 item,
+                wake: item.delivery === "queue" ? "input" : "steer",
               })
               .pipe(Effect.orDie)
+            return "admitted" as const
           }),
         )
-        yield* execution.wake(input.sessionID)
+        // A recovered move has no admission to ring the doorbell; pending input still needs a drain there.
+        if (outcome === "moved") yield* execution.wake(input.sessionID)
+        else yield* execution.poke(input.sessionID)
         const children = yield* store.list({ directory: session.location.directory, parentID: session.id })
         yield* Effect.forEach(
           children.filter((child) => child.location.workspaceID === session.location.workspaceID),
