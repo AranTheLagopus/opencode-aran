@@ -1271,11 +1271,11 @@ describe("shell scanner permission impact", () => {
       expect(yield* service.get(Permission.ID.create("per_req"))).toBeDefined()
       yield* service.reply({ requestID: asked.id, reply: "once" })
 
-      // assertNotDenied and Unattended both block required calls.
-      const notDenied = yield* Effect.exit(
-        service.assertNotDenied(assertion({ action: "shell", resources: ["git push origin main"] })),
-      )
-      expect(notDenied._tag).toBe("Failure")
+      // assertNotDenied and Unattended both block required calls with a clear policy message.
+      const notDenied = yield* service
+        .assertNotDenied(assertion({ action: "shell", resources: ["git push origin main"] }))
+        .pipe(Effect.flip)
+      expect(notDenied.message).toBe("Permission shell requires approval by policy")
       const unattended = yield* service
         .ask(assertion({ action: "shell", resources: ["git push origin main"] }))
         .pipe(Effect.provideService(Permission.Unattended, [{ action: "*", resource: "*", effect: "allow" }]))
@@ -1293,6 +1293,20 @@ describe("shell scanner permission impact", () => {
       expect(opaque.effect).toBe("ask")
       expect((yield* service.get(Permission.ID.create("per_opaque")))?.required).toBe(true)
       yield* service.reply({ requestID: opaque.id, reply: "once" })
+
+      // Unanalyzable shell commands also require approval when only a shell deny policy exists.
+      yield* setPolicies({ action: "tool.use", resource: "shell:rm -rf *", effect: "deny" })
+      const opaqueDeny = yield* service.ask(
+        assertion({
+          id: Permission.ID.create("per_opaque_deny"),
+          action: "shell",
+          resources: ["eval $CMD"],
+          metadata: { reason: "dynamic command" },
+        }),
+      )
+      expect(opaqueDeny.effect).toBe("ask")
+      expect((yield* service.get(Permission.ID.create("per_opaque_deny")))?.required).toBe(true)
+      yield* service.reply({ requestID: opaqueDeny.id, reply: "once" })
     }),
   )
 

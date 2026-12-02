@@ -343,7 +343,11 @@ const layer = Layer.effect(
     const assertNotDenied = Effect.fn("Permission.assertNotDenied")(function* (input: AssertInput) {
       const result = yield* evaluateInput(input)
       if (result.effect !== "deny" && !result.required) return
-      return yield* blocked(input, result)
+      return yield* blocked(input, {
+        ...result,
+        message:
+          result.message ?? (result.required ? `Permission ${input.action} requires approval by policy` : undefined),
+      })
     })
 
     const allows = Effect.fn("Permission.allows")(function* (input: AssertInput) {
