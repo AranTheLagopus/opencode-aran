@@ -5,6 +5,7 @@ import { ConfigIntegration } from "./config/integration.js"
 import { Wildcard } from "./util/wildcard.js"
 import { ConfigPolicy } from "@opencode/schema/config/policy"
 import type { Credential } from "./credential.js"
+import { ignoresCase } from "./permission/policy.js"
 
 /** Every policy statement in config, earliest-loaded first so it wins, each with the message a denial shows. */
 export function statements(entries: readonly Entry[]) {
@@ -30,12 +31,55 @@ export function match<Policy extends ConfigPolicy.Info>(
   policies: readonly Policy[],
   action: ConfigPolicy.Action,
   resource: string,
+  options?: { readonly ignoreCase?: boolean },
 ) {
-  return policies.findLast((policy) => policy.action === action && Wildcard.match(resource, policy.resource))
+  return policies.findLast(
+    (policy) => policy.action === action && Wildcard.match(resource, policy.resource, options?.ignoreCase),
+  )
 }
 
 export function decision(policies: readonly ConfigPolicy.Info[], action: ConfigPolicy.Action, resource: string) {
   return match(policies, action, resource)?.effect ?? "allow"
+}
+
+export interface ToolRequest {
+  readonly action: string
+  readonly resources: readonly string[]
+  readonly save?: readonly string[]
+  readonly metadata?: Readonly<Record<string, unknown>>
+}
+
+/** Deciding `tool.use` statement for a permission request (`deny` outranks `experimental.ask`). */
+export function toolPolicy<Policy extends ConfigPolicy.Info>(policies: readonly Policy[], request: ToolRequest) {
+  const matches = request.resources.map((resource) =>
+    match(policies, "tool.use", `${request.action}:${resource}`, {
+      ignoreCase: ignoresCase(request.action, resource),
+    }),
+  )
+  const denied = matches.find((policy) => policy?.effect === "deny")
+  if (denied) return denied
+  const asked = matches.find((policy) => policy?.effect === "experimental.ask")
+  if (asked) return asked
+  // A shell command the scanner could not analyze requires approval whenever any shell/path `experimental.ask` rule exists.
+  if (request.action === "shell" && typeof request.metadata?.reason === "string") {
+    return policies.findLast(
+      (policy) =>
+        policy.action === "tool.use" &&
+        policy.effect === "experimental.ask" &&
+        (policy.resource === "*" || /^(shell|external_directory):/.test(policy.resource)),
+    )
+  }
+  return undefined
+}
+
+/** True when `experimental.permission.save` denies saving or replaying approvals for the request. */
+export function saveDenied(policies: readonly ConfigPolicy.Info[], request: ToolRequest) {
+  return [...request.resources, ...(request.save ?? [])].some(
+    (resource) =>
+      match(policies, "experimental.permission.save", `${request.action}:${resource}`, {
+        ignoreCase: ignoresCase(request.action, resource),
+      })?.effect === "deny",
+  )
 }
 
 /**

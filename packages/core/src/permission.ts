@@ -6,7 +6,9 @@ import { Context, Deferred, Effect, Layer, Schema, Scope } from "effect"
 import { Permission } from "@opencode/schema/permission"
 import type { Tool } from "@opencode/schema/tool"
 import { Bus } from "./bus.js"
+import { Config } from "./config.js"
 import { Location } from "./location.js"
+import { ManagedPolicy } from "./managed-policy.js"
 import { Agent } from "./agent.js"
 import { SessionErrors } from "./session/error.js"
 import { SessionSchema } from "./session/schema.js"
@@ -148,6 +150,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const config = yield* Config.Service
     const location = yield* Location.Service
     const agents = yield* Agent.Service
     const sessions = yield* SessionStore.Service
@@ -204,10 +207,15 @@ const layer = Layer.effect(
     }
 
     const evaluateInput = Effect.fnUntraced(function* (input: AssertInput) {
+      const statements = ManagedPolicy.statements(yield* config.entries())
       const base = yield* configured(input.sessionID, input.agent)
       if (PermissionPolicy.evaluateAll(base, input.action, input.resources) === "deny")
-        return { effect: "deny" as const, policy: base }
-      const effective = PermissionPolicy.fallback(base, yield* savedPolicy())
+        return { effect: "deny" as const, policy: base, required: false, save: input.save }
+      const policy = ManagedPolicy.toolPolicy(statements, input)
+      if (policy?.effect === "deny")
+        return { effect: "deny" as const, message: policy.message, policy: base, required: false, save: undefined }
+      const saveDenied = ManagedPolicy.saveDenied(statements, input)
+      const effective = saveDenied ? base : PermissionPolicy.fallback(base, yield* savedPolicy())
       const effect = PermissionPolicy.evaluateAll(effective, input.action, input.resources)
       const event = yield* hooks.trigger("permission", "evaluate", {
         sessionID: input.sessionID,
@@ -218,9 +226,20 @@ const layer = Layer.effect(
         source: row(input.source),
         effect,
       })
+      const required = event.effect !== "deny" && policy?.effect === "experimental.ask"
+      const decided = required ? ("ask" as const) : event.effect
+      const save = required || saveDenied ? undefined : input.save
       const unattended = yield* Unattended
-      if (event.effect !== "ask" || unattended === undefined)
-        return { effect: event.effect, message: event.message, policy: effective }
+      if (decided !== "ask" || unattended === undefined)
+        return { effect: decided, message: event.message, policy: effective, required, save }
+      if (required)
+        return {
+          effect: "deny" as const,
+          message: `Permission ${input.action} needs approval, and nobody is present to give it`,
+          policy: effective,
+          required,
+          save,
+        }
       // When an evaluate hook downgraded `allow` to `ask`, unattended rules must explicitly allow the request
       // rather than inheriting the pre-hook `allow` from `effective`.
       const settled =
@@ -229,11 +248,13 @@ const layer = Layer.effect(
         (effect === "ask" || input.resources.length > 0) &&
         PermissionPolicy.evaluateAll(settled, input.action, input.resources) === "allow"
       )
-        return { effect: "allow" as const, policy: effective }
+        return { effect: "allow" as const, policy: effective, required: false, save }
       return {
         effect: "deny" as const,
         message: `Permission ${input.action} needs approval, and nobody is present to give it`,
         policy: effective,
+        required: false,
+        save,
       }
     })
 
@@ -248,16 +269,20 @@ const layer = Layer.effect(
         reason: result.message,
       })
 
-    function request(input: AssertInput, message?: string): Request {
+    function request(
+      input: AssertInput,
+      result: { readonly message?: string; readonly required?: boolean; readonly save?: readonly string[] },
+    ): Request {
       return {
         id: input.id ?? ID.create(),
         sessionID: input.sessionID,
         action: input.action,
         resources: input.resources,
-        save: input.save,
+        save: result.save,
+        required: result.required || undefined,
         metadata: input.metadata && withoutUndefined(input.metadata),
         source: row(input.source),
-        message,
+        message: result.message,
       }
     }
 
@@ -283,7 +308,7 @@ const layer = Layer.effect(
     const ask = Effect.fn("Permission.ask")(function* (input: AssertInput) {
       if (closed) return { id: input.id ?? ID.create(), effect: "deny" as const }
       const result = yield* evaluateInput(input)
-      const value = request(input, result.message)
+      const value = request(input, result)
       if (result.effect === "ask") yield* create(value, input.agent)
       return { id: value.id, effect: result.effect }
     })
@@ -296,7 +321,7 @@ const layer = Layer.effect(
           Effect.gen(function* () {
             if (result.effect === "deny") return yield* blocked(input, result)
             if (result.effect === "allow") return
-            const item = yield* create(request(input, result.message), input.agent)
+            const item = yield* create(request(input, result), input.agent)
             return yield* restore(Deferred.await(item.deferred)).pipe(
               // Deliberate defect tunnel: leaves wrap execution in blanket `mapError`, which
               // must not convert a user's decline into model-facing tool output. The decline
@@ -317,7 +342,7 @@ const layer = Layer.effect(
 
     const assertNotDenied = Effect.fn("Permission.assertNotDenied")(function* (input: AssertInput) {
       const result = yield* evaluateInput(input)
-      if (result.effect !== "deny") return
+      if (result.effect !== "deny" && !result.required) return
       return yield* blocked(input, result)
     })
 
@@ -373,6 +398,7 @@ const layer = Layer.effect(
           if (input.reply !== "always" || !existing.request.save?.length) return
 
           for (const [id, item] of pending) {
+            if (item.request.required) continue
             const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
               Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
             )
@@ -418,5 +444,5 @@ function withoutUndefined(record: Record<string, unknown>): Record<string, unkno
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Bus.node, Location.node, Agent.node, SessionStore.node, PermissionSaved.node, PluginHooks.node],
+  deps: [Bus.node, Config.node, Location.node, Agent.node, SessionStore.node, PermissionSaved.node, PluginHooks.node],
 })

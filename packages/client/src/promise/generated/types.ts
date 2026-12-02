@@ -930,6 +930,7 @@ export type PermissionRequest = {
   action: string
   resources: Array<string>
   save?: Array<string>
+  required?: boolean
   metadata?: { [x: string]: JsonValue }
   source?: PermissionSource
   message?: string
@@ -1986,6 +1987,7 @@ export type PermissionAsked = {
     action: string
     resources: Array<string>
     save?: Array<string>
+    required?: boolean
     metadata?: { [x: string]: any }
     source?: PermissionSource
     message?: string
@@ -2657,6 +2659,7 @@ export type ConfigEntry =
           action:
             | "provider.use"
             | "tool.use"
+            | "experimental.permission.save"
             | "integration.connect"
             | "integration.use"
             | "mcp.use"
@@ -2664,7 +2667,7 @@ export type ConfigEntry =
             | "plugin.use"
             | "websearch.use"
           resource: string
-          effect: "allow" | "deny"
+          effect: "allow" | "deny" | "experimental.ask"
         }>
         agents?: {
           [x: string]: {
@@ -2852,6 +2855,7 @@ export type ConfigEntry =
             action:
               | "provider.use"
               | "tool.use"
+              | "experimental.permission.save"
               | "integration.connect"
               | "integration.use"
               | "mcp.use"
@@ -2859,7 +2863,7 @@ export type ConfigEntry =
               | "plugin.use"
               | "websearch.use"
             resource: string
-            effect: "allow" | "deny"
+            effect: "allow" | "deny" | "experimental.ask"
           }>
         }
       }

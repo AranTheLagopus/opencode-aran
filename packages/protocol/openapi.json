@@ -19588,6 +19588,7 @@
                   "enum": [
                     "provider.use",
                     "tool.use",
+                    "experimental.permission.save",
                     "integration.connect",
                     "integration.use",
                     "mcp.use",
@@ -19601,7 +19602,7 @@
                 },
                 "effect": {
                   "type": "string",
-                  "enum": ["allow", "deny"]
+                  "enum": ["allow", "deny", "experimental.ask"]
                 }
               },
               "required": ["action", "resource", "effect"],
@@ -20040,6 +20041,7 @@
                       "enum": [
                         "provider.use",
                         "tool.use",
+                        "experimental.permission.save",
                         "integration.connect",
                         "integration.use",
                         "mcp.use",
@@ -20053,7 +20055,7 @@
                     },
                     "effect": {
                       "type": "string",
-                      "enum": ["allow", "deny"]
+                      "enum": ["allow", "deny", "experimental.ask"]
                     }
                   },
                   "required": ["action", "resource", "effect"],
@@ -24746,6 +24748,9 @@
             "items": {
               "type": "string"
             }
+          },
+          "required": {
+            "type": "boolean"
           },
           "metadata": {
             "type": "object"
@@ -30819,6 +30824,9 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "required": {
+                "type": "boolean"
               },
               "metadata": {
                 "type": "object"
