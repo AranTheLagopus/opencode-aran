@@ -1271,11 +1271,8 @@ describe("shell scanner permission impact", () => {
       expect(yield* service.get(Permission.ID.create("per_req"))).toBeDefined()
       yield* service.reply({ requestID: asked.id, reply: "once" })
 
-      // assertNotDenied and Unattended both block required calls with a clear policy message.
-      const notDenied = yield* service
-        .assertNotDenied(assertion({ action: "shell", resources: ["git push origin main"] }))
-        .pipe(Effect.flip)
-      expect(notDenied.message).toBe("Permission shell requires approval by policy")
+      // assertNotDenied only checks hard denies; Unattended still blocks required calls.
+      yield* service.assertNotDenied(assertion({ action: "shell", resources: ["git push origin main"] }))
       const unattended = yield* service
         .ask(assertion({ action: "shell", resources: ["git push origin main"] }))
         .pipe(Effect.provideService(Permission.Unattended, [{ action: "*", resource: "*", effect: "allow" }]))
@@ -1307,6 +1304,17 @@ describe("shell scanner permission impact", () => {
       expect(opaqueDeny.effect).toBe("ask")
       expect((yield* service.get(Permission.ID.create("per_opaque_deny")))?.required).toBe(true)
       yield* service.reply({ requestID: opaqueDeny.id, reply: "once" })
+
+      // A later broad allow lifts earlier shell denies for opaque commands too.
+      yield* setPolicies(
+        { action: "tool.use", resource: "shell:rm -rf *", effect: "deny" },
+        { action: "tool.use", resource: "shell:*", effect: "allow" },
+      )
+      expect(
+        (yield* service.ask(
+          assertion({ action: "shell", resources: ["eval $CMD"], metadata: { reason: "dynamic command" } }),
+        )).effect,
+      ).toBe("allow")
     }),
   )
 

@@ -2982,8 +2982,9 @@ function useToolPermission(part: () => SessionMessageAssistantTool | undefined) 
   const data = useData()
   const local = useLocal()
   return createMemo(() => {
-    const request = data.session.permission.list(ctx.sessionID)?.[0]
-    if (local.permission.mode === "autoaccept" && !request?.required) return false
+    const request = data.session.permission
+      .list(ctx.sessionID)
+      ?.find((item) => local.permission.mode !== "autoaccept" || item.required)
     return request?.source?.type === "tool" && request.source.id === part()?.id
   })
 }

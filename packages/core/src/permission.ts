@@ -210,10 +210,9 @@ const layer = Layer.effect(
       const statements = ManagedPolicy.statements(yield* config.entries())
       const base = yield* configured(input.sessionID, input.agent)
       if (PermissionPolicy.evaluateAll(base, input.action, input.resources) === "deny")
-        return { effect: "deny" as const, policy: base, required: false, save: input.save }
+        return { effect: "deny" as const, policy: base }
       const policy = ManagedPolicy.toolPolicy(statements, input)
-      if (policy?.effect === "deny")
-        return { effect: "deny" as const, message: policy.message, policy: base, required: false, save: undefined }
+      if (policy?.effect === "deny") return { effect: "deny" as const, message: policy.message, policy: base }
       const saveDenied = ManagedPolicy.saveDenied(statements, input)
       const effective = saveDenied ? base : PermissionPolicy.fallback(base, yield* savedPolicy())
       const effect = PermissionPolicy.evaluateAll(effective, input.action, input.resources)
@@ -226,20 +225,19 @@ const layer = Layer.effect(
         source: row(input.source),
         effect,
       })
-      const required = event.effect !== "deny" && policy?.effect === "experimental.ask"
-      const decided = required ? ("ask" as const) : event.effect
-      const save = required || saveDenied ? undefined : input.save
       const unattended = yield* Unattended
-      if (decided !== "ask" || unattended === undefined)
-        return { effect: decided, message: event.message, policy: effective, required, save }
-      if (required)
+      if (event.effect !== "deny" && policy?.effect === "experimental.ask") {
+        if (unattended === undefined)
+          return { effect: "ask" as const, message: event.message, policy: effective, required: true }
         return {
           effect: "deny" as const,
           message: `Permission ${input.action} needs approval, and nobody is present to give it`,
           policy: effective,
-          required,
-          save,
         }
+      }
+      const save = saveDenied ? undefined : input.save
+      if (event.effect !== "ask" || unattended === undefined)
+        return { effect: event.effect, message: event.message, policy: effective, save }
       // When an evaluate hook downgraded `allow` to `ask`, unattended rules must explicitly allow the request
       // rather than inheriting the pre-hook `allow` from `effective`.
       const settled =
@@ -248,13 +246,11 @@ const layer = Layer.effect(
         (effect === "ask" || input.resources.length > 0) &&
         PermissionPolicy.evaluateAll(settled, input.action, input.resources) === "allow"
       )
-        return { effect: "allow" as const, policy: effective, required: false, save }
+        return { effect: "allow" as const, policy: effective }
       return {
         effect: "deny" as const,
         message: `Permission ${input.action} needs approval, and nobody is present to give it`,
         policy: effective,
-        required: false,
-        save,
       }
     })
 
@@ -342,12 +338,8 @@ const layer = Layer.effect(
 
     const assertNotDenied = Effect.fn("Permission.assertNotDenied")(function* (input: AssertInput) {
       const result = yield* evaluateInput(input)
-      if (result.effect !== "deny" && !result.required) return
-      return yield* blocked(input, {
-        ...result,
-        message:
-          result.message ?? (result.required ? `Permission ${input.action} requires approval by policy` : undefined),
-      })
+      if (result.effect !== "deny") return
+      return yield* blocked(input, result)
     })
 
     const allows = Effect.fn("Permission.allows")(function* (input: AssertInput) {

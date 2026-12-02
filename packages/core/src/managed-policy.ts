@@ -60,15 +60,16 @@ export function toolPolicy<Policy extends ConfigPolicy.Info>(policies: readonly 
   if (denied) return denied
   const asked = matches.find((policy) => policy?.effect === "experimental.ask")
   if (asked) return asked
-  // A shell command the scanner could not analyze requires approval whenever any shell/path deny or `experimental.ask` rule exists.
+  // A shell command the scanner could not analyze requires approval unless a later broad allow lifts earlier shell rules.
   if (request.action === "shell" && typeof request.metadata?.reason === "string") {
     const matched = policies.findLast(
       (policy) =>
         policy.action === "tool.use" &&
-        (policy.effect === "experimental.ask" || policy.effect === "deny") &&
-        (policy.resource === "*" || /^(shell|external_directory):/.test(policy.resource)),
+        (policy.effect === "allow"
+          ? policy.resource === "*" || policy.resource === "shell:*"
+          : policy.resource === "*" || policy.resource.startsWith("shell:")),
     )
-    if (matched) return { ...matched, effect: "experimental.ask" as const }
+    if (matched && matched.effect !== "allow") return { effect: "experimental.ask" as const, message: undefined }
   }
   return undefined
 }
