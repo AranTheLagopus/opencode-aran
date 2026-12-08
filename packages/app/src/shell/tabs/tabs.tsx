@@ -79,6 +79,8 @@ export type TabRegion = "side" | "bottom"
 
 export type TabRegionSize = "sessionWidth" | "bottomHeight" | "splitRatio"
 
+export type SplitOrientation = "vertical" | "horizontal"
+
 export const draftHref = (draftID: string) => `/new-session?draftId=${encodeURIComponent(draftID)}`
 
 export const tabHref = (tab: Tab) =>
@@ -1032,6 +1034,26 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
         }
 
         setRegions(key, size, value)
+      },
+      splitOrientation(tab: Tab | undefined): SplitOrientation | undefined {
+        if (!tab) return
+
+        return regions[tabKey(tab)]?.splitOrientation
+      },
+      setSplitOrientation(tab: Tab | undefined, orientation: SplitOrientation) {
+        if (!tab) return
+        const key = tabKey(tab)
+        const current = regions[key]
+
+        if (current?.splitOrientation === orientation) return
+
+        if (!current) {
+          setRegions(key, { splitOrientation: orientation })
+
+          return
+        }
+
+        setRegions(key, "splitOrientation", orientation)
       },
     }
 

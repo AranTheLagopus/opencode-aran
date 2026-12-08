@@ -59,6 +59,8 @@ export const Regions = Schema.Record(
       bottom: Schema.optional(Schema.Boolean),
       bottomHeight: Schema.optional(Schema.Finite),
       splitRatio: Schema.optional(Schema.Finite),
+      /** How the side region's two panes arrange: stacked (default) or side by side. */
+      splitOrientation: Schema.optional(Schema.Literals(["vertical", "horizontal"])),
     }).pipe(Schema.encodeKeys({ side: "review" })),
   ),
 )

@@ -114,6 +114,7 @@ function SessionScreenContent(props: {
     shown: (pane) => (pane === "bottom" ? bottomOpen() : region.pane(pane).keys().length > 0),
     drop: (key, target) =>
       batch(() => {
+        if (target.splitOrientation) session.layout.view().split.setOrientation(target.splitOrientation)
         session.layout.tabs().move(key, target.pane, target.before)
 
         if (target.pane === "bottom") session.layout.view().bottom.setOpened(true)

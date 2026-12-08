@@ -734,6 +734,8 @@ export const dict = {
   "session.panel.reviewAndFiles": "Review and files",
   "session.panel.bottom": "Bottom panel",
   "session.panel.bottom.hide": "Hide bottom panel",
+  "session.panel.split.sideBySide": "Split side by side",
+  "session.panel.split.stack": "Stack panes",
   "session.error.notFound": "This session cannot be found",
   "session.reference.open": "Open Session",
   "session.reference.copyTitle": "Copy Session Title",

@@ -1121,6 +1121,8 @@ export const dict = {
   "session.tab.new": "新建标签页",
   "session.panel.bottom": "底部面板",
   "session.panel.bottom.hide": "隐藏底部面板",
+  "session.panel.split.sideBySide": "左右分栏",
+  "session.panel.split.stack": "上下分栏",
   "session.reference.open": "打开会话",
   "session.reference.copyTitle": "复制会话标题",
   "session.reference.copyTitle.failed": "复制会话标题失败",

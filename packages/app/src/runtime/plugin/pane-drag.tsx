@@ -17,8 +17,8 @@ import {
 /**
  * Drags side and bottom panel tabs between panes. The strips and pane bodies mark themselves with `data-pane-strip`,
  * `data-pane-tab` and `data-pane-content`; the session row with `data-pane-row`. Dropping on a strip places the tab
- * between its neighbours, on a pane body moves it there, on the lower half of the side pane splits it, and on the
- * bottom edge of the session opens the bottom pane.
+ * between its neighbours, on a pane body moves it there, on the lower half of the side pane stacks a split below,
+ * on the end half splits side by side, and on the bottom edge of the session opens the bottom pane.
  */
 export function createPaneDrag(input: {
   /** The session whose tabs drag; a change cancels the gesture, so a release cannot move a tab in another session. */
@@ -82,12 +82,39 @@ export function createPaneDrag(input: {
     if (content && contentPane) {
       const rect = content.getBoundingClientRect()
 
-      if (contentPane === "side" && !input.shown("split") && y > rect.top + rect.height / 2)
-        return {
-          pane: "split",
-          strip: false,
-          rect: { left: rect.left, top: rect.top + rect.height / 2, width: rect.width, height: rect.height / 2 },
+      // An empty split: the lower half stacks panes, the end half puts them side by side. The corner prefers the
+      // nearer edge so both directions stay reachable.
+      if (contentPane === "side" && !input.shown("split")) {
+        const rtl = document.documentElement.dir === "rtl"
+        const midX = rect.left + rect.width / 2
+        const midY = rect.top + rect.height / 2
+        const overEnd = rtl ? x < midX : x > midX
+        const overBottom = y > midY
+
+        if (overEnd || overBottom) {
+          const distEnd = rtl ? midX - x : x - midX
+          const distBottom = y - midY
+          const sideBySide = overEnd && (!overBottom || distEnd >= distBottom)
+
+          if (sideBySide) {
+            return {
+              pane: "split",
+              strip: false,
+              splitOrientation: "horizontal",
+              rect: rtl
+                ? { left: rect.left, top: rect.top, width: rect.width / 2, height: rect.height }
+                : { left: midX, top: rect.top, width: rect.width / 2, height: rect.height },
+            }
+          }
+
+          return {
+            pane: "split",
+            strip: false,
+            splitOrientation: "vertical",
+            rect: { left: rect.left, top: midY, width: rect.width, height: rect.height / 2 },
+          }
         }
+      }
 
       return { pane: contentPane, strip: false, rect: toRect(rect) }
     }

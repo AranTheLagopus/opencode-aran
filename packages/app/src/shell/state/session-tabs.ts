@@ -1,4 +1,4 @@
-/** Where a tab shows: the side pane, the pane split below it, or the bottom pane under the session. */
+/** Where a tab shows: the side pane, the pane split beside/below it, or the bottom pane under the session. */
 export type SessionPane = "side" | "split" | "bottom"
 
 export const SESSION_PANES: readonly SessionPane[] = ["side", "split", "bottom"]

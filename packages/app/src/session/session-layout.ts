@@ -55,6 +55,9 @@ export const useSessionLayout = () => {
     setBottomHeight: (height: number) => tabs.setRegionSize(currentTab(), "bottomHeight", height),
     splitRatio: () => tabs.regionSize(currentTab(), "splitRatio"),
     setSplitRatio: (ratio: number) => tabs.setRegionSize(currentTab(), "splitRatio", ratio),
+    splitOrientation: () => tabs.splitOrientation(currentTab()),
+    setSplitOrientation: (orientation: "vertical" | "horizontal") =>
+      tabs.setSplitOrientation(currentTab(), orientation),
   }
 
   return {

@@ -57,6 +57,8 @@ export type LocalProject = Partial<Project> & { worktree: string }
 
 export type HomeProjectSelection = typeof layoutSchema.Type.home.selection
 
+export type SplitOrientation = "vertical" | "horizontal"
+
 export type TabRegions = {
   sideOpened: Accessor<boolean>
   setSideOpened(opened: boolean): void
@@ -68,6 +70,8 @@ export type TabRegions = {
   setBottomHeight(height: number): void
   splitRatio: Accessor<number | undefined>
   setSplitRatio(ratio: number): void
+  splitOrientation: Accessor<SplitOrientation | undefined>
+  setSplitOrientation(orientation: SplitOrientation): void
 }
 
 export type LayoutRoute =
@@ -619,10 +623,15 @@ export const { use: useLayout, provider: LayoutProvider } = createSimpleContext(
             height: createMemo(() => regions.bottomHeight() ?? DEFAULT_DOCK_HEIGHT),
             resize: regions.setBottomHeight,
           },
-          /** The share of the side region's height the side pane takes while a pane is split below it. */
+          /**
+           * The share of the side region the first pane takes while a second pane is split beside or
+           * below it, and whether those panes stack (vertical, default) or sit side by side.
+           */
           split: {
             ratio: createMemo(() => regions.splitRatio() ?? 0.5),
             resize: regions.setSplitRatio,
+            orientation: createMemo(() => regions.splitOrientation() ?? "vertical"),
+            setOrientation: regions.setSplitOrientation,
           },
           session: {
             width: createMemo(() => regions.sessionWidth() ?? DEFAULT_SESSION_WIDTH),

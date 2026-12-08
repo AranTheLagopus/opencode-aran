@@ -36,8 +36,9 @@ import { selectDeferredMenuOpen } from "./deferred-menu-machine"
 import type { PaneDrag } from "./pane-drag"
 
 const PANE_HEIGHT_MIN = 120
+const PANE_WIDTH_MIN = 160
 
-/** The side region: the side pane, the pane split below it, and the inner sidebar. */
+/** The side region: the side pane, the pane split beside or below it, and the inner sidebar. */
 export function SideRegion(props: {
   view: MountedSession
   screen: SessionScreen
@@ -65,13 +66,14 @@ export function SideRegion(props: {
   // Once shown, the contents stay mounted while the region is hidden, so reopening doesn't rebuild them mid-flight.
   const contentMounted = createMemo<boolean>((mounted) => mounted || tabsVisible(), false)
   const panelWidth = createMemo(() => (tabsVisible() ? "auto" : "0px"))
+  const horizontal = createMemo(() => view().split.orientation() === "horizontal")
 
   // Opening the side region with no tabs shows a new tab view, once per opening and session (`new-tab-machine.ts`).
   createRenderEffect(() => props.region.syncSideOpen(tabsOpen() && layout.ready()))
   onCleanup(() => props.region.syncSideOpen(false))
 
   // The split pane shows while it holds tabs; when the side pane has none, New tabs included, the split pane takes the
-  // whole height.
+  // whole region.
   const panes = createMemo(() => {
     const split = props.region.pane("split").keys().length > 0
 
@@ -83,16 +85,37 @@ export function SideRegion(props: {
     return ["side", "split"] as const
   })
 
-  const [column, setColumn] = createStore({ height: 0 })
+  const [column, setColumn] = createStore({ height: 0, width: 0 })
   const [root, setRoot] = createSignal<HTMLElement>()
   let stack: HTMLDivElement | undefined
 
   createResizeObserver(
     () => stack,
-    ({ height }) => setColumn({ height }),
+    (rect) => setColumn({ height: Math.round(rect.height), width: Math.round(rect.width) }),
   )
 
-  const lowerHeight = createMemo(() => Math.round(column.height * (1 - view().split.ratio())))
+  // Keep the first pane's share in a usable range so a leftover vertical ratio cannot collapse a side-by-side pane.
+  const ratio = createMemo(() => Math.min(0.85, Math.max(0.15, view().split.ratio())))
+  const secondaryShare = createMemo(() => 1 - ratio())
+  const stackSize = () => (horizontal() ? column.width || stack?.clientWidth || 0 : column.height || stack?.clientHeight || 0)
+  const secondarySize = createMemo(() => Math.round(stackSize() * secondaryShare()))
+
+  // Always available: with one pane it sets how the next split arranges; with two it flips the current layout.
+  const orientationToggle = () => (
+    <Tooltip
+      value={language.t(horizontal() ? "session.panel.split.stack" : "session.panel.split.sideBySide")}
+      placement="bottom"
+      class="flex items-center"
+    >
+      <IconButton
+        icon={<Icon name={horizontal() ? "layout-bottom" : "layout-right"} />}
+        variant="ghost-muted"
+        size="small"
+        onClick={() => view().split.setOrientation(horizontal() ? "vertical" : "horizontal")}
+        aria-label={language.t(horizontal() ? "session.panel.split.stack" : "session.panel.split.sideBySide")}
+      />
+    </Tooltip>
+  )
 
   guardClosingFocus({
     root,
@@ -110,6 +133,7 @@ export function SideRegion(props: {
         aria-label={language.t("session.panel.reviewAndFiles")}
         aria-hidden={!tabsOpen()}
         data-focused={props.region.focus.focused() || undefined}
+        data-split-orientation={horizontal() ? "horizontal" : "vertical"}
         class="relative h-full shrink-0 min-w-0 flex overflow-hidden bg-v2-background-bg-base rounded-[10px] shadow-[var(--v2-elevation-raised)] outline-none"
         classList={{ "flex-1": tabsVisible() }}
         style={{ width: panelWidth() }}
@@ -125,7 +149,11 @@ export function SideRegion(props: {
           >
             <div
               ref={stack}
-              class="relative min-w-0 h-full flex-1 flex flex-col overflow-hidden bg-v2-background-bg-base"
+              class="relative min-w-0 h-full flex-1 overflow-hidden bg-v2-background-bg-base"
+              classList={{
+                "flex flex-col": !horizontal(),
+                "flex flex-row": horizontal(),
+              }}
             >
               <For each={panes()}>
                 {(pane, index) => (
@@ -134,23 +162,39 @@ export function SideRegion(props: {
                     data-pane={pane}
                     class="relative min-h-0 min-w-0 bg-v2-background-bg-base"
                     classList={{
-                      "flex-1": panes().length === 1 || index() === 0,
-                      "shrink-0 border-t border-v2-border-border-base": index() > 0,
+                      "flex-1": panes().length === 1,
+                      "shrink-0": panes().length > 1,
+                      "border-t border-v2-border-border-base": index() > 0 && !horizontal(),
+                      "border-s border-v2-border-border-base": index() > 0 && horizontal(),
                     }}
-                    style={index() > 0 ? { height: `${lowerHeight()}px` } : undefined}
+                    style={
+                      panes().length > 1
+                        ? horizontal()
+                          ? { width: `${(index() === 0 ? ratio() : secondaryShare()) * 100}%` }
+                          : { height: `${(index() === 0 ? ratio() : secondaryShare()) * 100}%` }
+                        : undefined
+                    }
                   >
                     <Show when={index() > 0}>
                       <div onPointerDown={(event) => props.size.start(event)}>
                         <ResizeHandle
-                          direction="vertical"
+                          direction={horizontal() ? "horizontal" : "vertical"}
                           edge="start"
-                          size={lowerHeight()}
-                          min={PANE_HEIGHT_MIN}
-                          max={Math.max(PANE_HEIGHT_MIN, column.height - PANE_HEIGHT_MIN)}
-                          onResize={(height) => {
+                          size={secondarySize()}
+                          min={horizontal() ? PANE_WIDTH_MIN : PANE_HEIGHT_MIN}
+                          max={Math.max(
+                            horizontal() ? PANE_WIDTH_MIN : PANE_HEIGHT_MIN,
+                            stackSize() - (horizontal() ? PANE_WIDTH_MIN : PANE_HEIGHT_MIN),
+                          )}
+                          onResize={(size) => {
                             props.size.touch()
+                            const total = stackSize()
 
-                            if (column.height > 0) view().split.resize(1 - height / column.height)
+                            if (total > 0) {
+                              view().split.resize(
+                                Math.min(0.85, Math.max(0.15, 1 - size / total)),
+                              )
+                            }
                           }}
                           onDraggingChange={setPanelResizing}
                         />
@@ -167,6 +211,7 @@ export function SideRegion(props: {
                       animate={() => !props.size.active()}
                       placeholder={index() === 0}
                       actions={index() === 0}
+                      end={index() === 0 ? orientationToggle() : undefined}
                       toggle={index() === 0 ? props.toggle : undefined}
                       drag={props.drag}
                     />

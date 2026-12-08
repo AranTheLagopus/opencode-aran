@@ -11,6 +11,8 @@ export type PaneDropTarget = {
   readonly before?: string
   readonly strip: boolean
   readonly rect: Rect
+  /** When dropping creates the side region's split pane, how those panes arrange. */
+  readonly splitOrientation?: "vertical" | "horizontal"
 }
 
 export type PaneDragState =
