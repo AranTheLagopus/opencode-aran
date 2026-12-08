@@ -1,0 +1,48 @@
+name: build-linux-x64
+
+# Manual build for the linux-x64 CLI binary (with embedded Web UI).
+# Download the artifact and install to ops: /mnt/data/04-运维部署/opencode-cli/bin/opencode
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-linux-x64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build linux-x64 CLI (single)
+        run: bun run --cwd packages/cli build --single
+
+      - name: Smoke version
+        run: |
+          BIN=packages/cli/dist/opencode-linux-x64/bin/opencode
+          test -x "$BIN"
+          "$BIN" --version
+          ls -lh "$BIN"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-linux-x64
+          path: packages/cli/dist/opencode-linux-x64/bin/opencode
+          if-no-files-found: error
+          retention-days: 14
